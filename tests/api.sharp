@@ -10,6 +10,7 @@ import ( std.testing, std.io, html5, sanitize )
 tests "sanitize.api" {
     test "the front door: sanitize.html with the defaults" {
         expect(sanitize.html("<p>Hello <b onclick=\"steal()\">world</b><script>alert(1)</script></p>")).should_be("<p>Hello <b>world</b></p>");
+        expect(sanitize.html("<object data=\"x\"></object><embed src=\"x\"><form action=\"javascript:x\"><input name=\"submit\"></form>")).should_be("<form><input></form>");
         expect(sanitize.html("<a href=\"javascript:alert(1)\">x</a>")).should_be("<a>x</a>");
         expect(sanitize.html("<a href=\"https://example.com\" target=\"_blank\">x</a>")).should_be("<a href=\"https://example.com\">x</a>");
         expect(sanitize.html("<img src=\"x\" onerror=\"alert(1)\">")).should_be("<img src=\"x\">");
@@ -54,9 +55,21 @@ tests "sanitize.api" {
         expect(sanitize.text("<b>x</b> & \"y\" 'z'")).should_be("&lt;b&gt;x&lt;/b&gt; &amp; &quot;y&quot; &#39;z&#39;");
     }
     test "the lower layer: an html5 tree cleaned in place" {
+        nodes := html5.parse_fragment("<p onclick=\"x\">a<script>b</script></p>", "div");
+        sanitize.policy().clean(nodes);
+        expect(nodes.to_html()).should_be("<p>a</p>");
         doc := html5.parse("<p onclick=\"x\">a<script>b</script></p>");
         body := doc.body()!!;
         sanitize.policy().clean(body);
         expect(body.inner_html()).should_be("<p>a</p>");
+    }
+    test "the README's lines" {
+        expect(sanitize.html("<p>Hi <b onclick=\"steal()\">you</b><script>x()</script></p>")).should_be("<p>Hi <b>you</b></p>");
+        expect(sanitize.text("<b>x</b> & y")).should_be("&lt;b&gt;x&lt;/b&gt; &amp; y");
+        p := sanitize.policy { only("p", "a", "em", "strong", "code", "pre"); only_attributes("href"); };
+        frag := p.tree("<p>a <a href=\"/1\">1</a> <a href=\"/2\">2</a></p><script>x</script>");
+        expect(frag.select("a").size()).should_be(2);
+        p.on_element { e -> if(e.name() == "a") { e.set_attribute("rel", "noopener"); } };
+        expect(p.apply("<a href=\"/x\">y</a>")).should_be("<a href=\"/x\" rel=\"noopener\">y</a>");
     }
 }
