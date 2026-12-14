@@ -1,0 +1,225 @@
+mod sanitize_tests_options;
+
+import ( std.testing, std.io, html5, sanitize )
+
+/**
+ * The options, each against DOMPurify's own configuration tests (test/test-suite.js, the "Config" modules and
+ * the regressions that hold with the defaults): one test per option family with named rows. A row is a text,
+ * a policy and the outputs DOMPurify accepts (browsers differ in little things, so there may be several); the
+ * row passes when the output is one of them. The mXSS regressions ask only that the payload is gone.
+ */
+
+/** one row: what goes in, under which policy, and what may come out */
+class row {
+    label : string;
+    dirty : string;
+    rules : policy;
+    expected : list<string> = new list<string>();
+
+    row(label: string, dirty: string, rules: policy) {
+        self->label = label;
+        self->dirty = dirty;
+        self->rules = rules;
+    }
+
+    def gives(text: string) : self {
+        expected.add(text);
+        return self;
+    }
+}
+
+/** runs the rows; "" when all pass, else the failures */
+def check(rows: list<row>) : string {
+    failed := new list<string>();
+    foreach(r in rows) {
+        actual : string = r.rules.apply(r.dirty);
+        if(!r.expected.contains(actual)) {
+            failed.add(r.label + ": got " + actual + ", expected " + io_strings.join(r.expected, " or "));
+        }
+    }
+    return io_strings.join(failed, "\n");
+}
+
+/** the default policy, DOMPurify's whole default (HTML, SVG and MathML) */
+def full() : policy {
+    return sanitize.policy { svg(); mathml(); };
+}
+
+tests "sanitize.options" {
+    test "content of removed elements: kept by default, dropped with drop_content" {
+        rows := new list<row>();
+        rows.add(new row("drop_content takes an iframe's text with it", "<iframe>Hello</iframe>", sanitize.policy { drop_content(); }).gives(""));
+        rows.add(new row("only() keeps text and the listed elements", "<a href=\"#\">abc<b style=\"color:red\">123</b><q class=\"cite\">123</b></a>",
+            sanitize.policy { only("b", "q"); only_attributes("style"); }).gives("abc<b style=\"color:red\">123</b><q>123</q>"));
+        rows.add(new row("only() with drop_content drops the text of the removed <a> too", "<a href=\"#\">abc<b style=\"color:red\">123</b><q class=\"cite\">123</b></a>",
+            sanitize.policy { only("b", "q"); only_attributes("style"); drop_content(); }).gives(""));
+        rows.add(new row("drop_content: nothing left", "<a href=\"#\">abc</a>", sanitize.policy { only("b", "q"); drop_content(); }).gives(""));
+        rows.add(new row("descendants stay when only the parent goes", "<form><input name=\"parentNode\"></form>", sanitize.policy { only("input"); }).gives("<input>"));
+        rows.add(new row("forbid + drop_content_of: the content of <p> goes, that of <div> stays", "<div><b>preserve me</b></div><p><b>no not preserve me</b></p>",
+            sanitize.policy { forbid("div", "p"); drop_content_of("p"); }).gives("<b>preserve me</b>"));
+        rows.add(new row("drop_content_of several", "<div><b>preserve me</b></div><p><b>no not preserve me</b></p><a><i>also no preserve me</i></a>",
+            sanitize.policy { forbid("div", "p", "a"); drop_content_of("p", "a"); }).gives("<b>preserve me</b>"));
+        rows.add(new row("the default list (script) still applies beside drop_content_of", "<script>var a = 1;</script><p><b>no not preserve me</b></p><a><i>preserve me</i></a>",
+            sanitize.policy { forbid("script", "p", "a"); drop_content_of("p"); }).gives("<i>preserve me</i>"));
+        rows.add(new row("keep_content_of: an iframe's text stays", "<iframe>Hello</iframe>", sanitize.policy { keep_content_of("iframe"); }).gives("Hello"));
+        expect(check(rows)).should_be("");
+    }
+    test "data-* and aria-* attributes" {
+        rows := new list<row>();
+        rows.add(new row("a malformed data- name goes", "<a href=\"#\" data-abc\"=\"foo\">abc</a>", sanitize.policy()).gives("<a href=\"#\">abc</a>"));
+        rows.add(new row("no_data_attributes removes them", "<a href=\"#\" data-abc=\"foo\">abc</a>", sanitize.policy { no_data_attributes(); }).gives("<a href=\"#\">abc</a>"));
+        rows.add(new row("a well-formed data- name stays", "<a href=\"#\" data-abc=\"foo\">abc</a>", sanitize.policy()).gives("<a href=\"#\" data-abc=\"foo\">abc</a>"));
+        rows.add(new row("digits and dashes", "<a href=\"#\" data-abc-1-2-3=\"foo\">abc</a>", sanitize.policy()).gives("<a href=\"#\" data-abc-1-2-3=\"foo\">abc</a>"));
+        rows.add(new row("nothing after data- is refused", "<a href=\"#\" data-\"\"=\"foo\">abc</a>", sanitize.policy()).gives("<a href=\"#\">abc</a>"));
+        rows.add(new row("Latin letters are accepted", "<a href=\"#\" data-äöü=\"foo\">abc</a>", sanitize.policy()).gives("<a href=\"#\" data-äöü=\"foo\">abc</a>"));
+        rows.add(new row("the middle dot is accepted", "<a href=\"#\" data-·._=\"foo\">abc</a>", sanitize.policy()).gives("<a href=\"#\" data-·._=\"foo\">abc</a>"));
+        rows.add(new row("the micro sign is not", "<a href=\"#\" data-µ=\"foo\">abc</a>", sanitize.policy()).gives("<a href=\"#\">abc</a>"));
+        rows.add(new row("forbid_attribute wins over data-", "<a href=\"#\" data-evil=\"foo\">abc</a>", sanitize.policy { forbid_attribute("data-evil"); }).gives("<a href=\"#\">abc</a>"));
+        rows.add(new row("aria- stays", "<div aria-label=\"x\" aria-=\"y\">a</div>", sanitize.policy()).gives("<div aria-label=\"x\">a</div>"));
+        rows.add(new row("no_aria_attributes", "<div aria-label=\"x\">a</div>", sanitize.policy { no_aria_attributes(); }).gives("<div>a</div>"));
+        expect(check(rows)).should_be("");
+    }
+    test "allow and allow_attribute: more elements and attributes" {
+        rows := new list<row>();
+        rows.add(new row("allow a custom element", "<my-component>abc</my-component>", sanitize.policy { allow("my-component"); }).gives("<my-component>abc</my-component>"));
+        rows.add(new row("its attribute still needs allowing", "<my-component my-attr=\"foo\">abc</my-component>", sanitize.policy { allow("my-component"); }).gives("<my-component>abc</my-component>"));
+        rows.add(new row("allow + allow_attribute keep both", "<my-component my-attr=\"foo\">abc</my-component>",
+            sanitize.policy { allow("my-component"); allow_attribute("my-attr"); }).gives("<my-component my-attr=\"foo\">abc</my-component>"));
+        rows.add(new row("allow_attribute(tag, name) is per element", "<one attribute-one=\"1\" attribute-two=\"2\"></one><two attribute-one=\"1\" attribute-two=\"2\"></two>",
+            sanitize.policy { allow("one", "two"); allow_attribute("one", "attribute-one"); allow_attribute("two", "attribute-two"); })
+            .gives("<one attribute-one=\"1\"></one><two attribute-two=\"2\"></two>"));
+        rows.add(new row("per element on a built-in tag", "<div custom-attr=\"test\">content</div><p custom-attr=\"no\">x</p>",
+            sanitize.policy { allow_attribute("div", "custom-attr"); }).gives("<div custom-attr=\"test\">content</div><p>x</p>"));
+        rows.add(new row("an allowed name does not skip the link rule", "<a href=\"javascript:alert(1)\">x</a><a href=\"https://example.com\">y</a>",
+            sanitize.policy { allow_attribute("a", "href"); }).gives("<a>x</a><a href=\"https://example.com\">y</a>"));
+        rows.add(new row("comments() keeps comments, but not one that reads as markup", "<p>x<!-- note --><!-- <b> --></p>", sanitize.policy { comments(); }).gives("<p>x<!-- note --></p>"));
+        rows.add(new row("comments go by default", "<p>x<!-- note --></p>", sanitize.policy()).gives("<p>x</p>"));
+        rows.add(new row("svg() keeps SVG", "<svg viewBox=\"0 0 1 1\"><circle r=\"1\"></circle></svg>", sanitize.policy { svg(); }).gives("<svg viewBox=\"0 0 1 1\"><circle r=\"1\"></circle></svg>"));
+        rows.add(new row("without svg() the SVG goes, its text stays", "<p>a<svg><title>t</title></svg>b</p>", sanitize.policy()).gives("<p>ab</p>"));
+        rows.add(new row("mathml() keeps MathML", "<math><mi>x</mi></math>", sanitize.policy { mathml(); }).gives("<math><mi>x</mi></math>"));
+        rows.add(new row("tbody comes with table", "<table><tr><td>1</td></tr></table>", sanitize.policy { only("table", "tr", "td"); }).gives("<table><tbody><tr><td>1</td></tr></tbody></table>"));
+        expect(check(rows)).should_be("");
+    }
+    test "forbid and forbid_attribute win over everything" {
+        rows := new list<row>();
+        rows.add(new row("forbid removes the element and keeps its content", "<a>123<b>456</b></a>", sanitize.policy { forbid("b"); }).gives("<a>123456</a>"));
+        rows.add(new row("nested", "<a>123<b>456<script>alert(1)</script></b></a>789", sanitize.policy { forbid("a", "b"); }).gives("123456789"));
+        rows.add(new row("an unknown name changes nothing", "<a>123<b>456</b></a>", sanitize.policy { forbid("c"); }).gives("<a>123<b>456</b></a>"));
+        rows.add(new row("with script", "<a>123<b>456<script>alert(1)</script></b></a>789", sanitize.policy { forbid("script", "b"); }).gives("<a>123456</a>789"));
+        rows.add(new row("forbid wins over allow", "<a>123<b>456</b></a>", sanitize.policy { allow("b"); forbid("b"); }).gives("<a>123456</a>"));
+        rows.add(new row("forbid_attribute", "<a x=\"1\">123<b>456</b></a>", sanitize.policy { forbid_attribute("x"); }).gives("<a>123<b>456</b></a>"));
+        rows.add(new row("two attributes, class stays", "<a class=\"0\" x=\"1\">123<b y=\"1\">456<script>alert(1)</script></b></a>789",
+            sanitize.policy { forbid_attribute("x", "y"); }).gives("<a class=\"0\">123<b>456</b></a>789"));
+        rows.add(new row("a repeated attribute", "<a y=\"1\">123<b y=\"1\" y=\"2\">456</b></a>", sanitize.policy { forbid_attribute("y"); }).gives("<a>123<b>456</b></a>"));
+        rows.add(new row("inside removed content too", "<a>123<b x=\"1\">456<script y=\"1\">alert(1)</script></b></a>789",
+            sanitize.policy { forbid_attribute("x", "y"); }).gives("<a>123<b>456</b></a>789"));
+        rows.add(new row("forbid_attribute wins over a hook", "<a x=\"1\">1</a>", sanitize.policy { forbid_attribute("x"); on_attribute { e, name, value -> true }; }).gives("<a>1</a>"));
+        expect(check(rows)).should_be("");
+    }
+    test "links: schemes, plain values, unknown schemes, data links" {
+        rows := new list<row>();
+        rows.add(new row("plain_value exempts an attribute from the link rule", "<b typeof=\"bla:h\">123</b>",
+            sanitize.policy { only_attributes("typeof"); plain_value("typeof"); }).gives("<b typeof=\"bla:h\">123</b>"));
+        rows.add(new row("without it the value fails the link rule", "<b typeof=\"bla:h\">123</b>", sanitize.policy { only_attributes("typeof"); }).gives("<b>123</b>"));
+        rows.add(new row("plain_value adds to the defaults", "<div poster=\"x:y\" style=\"color: red\">Test</div>",
+            sanitize.policy { plain_value("poster"); }).gives("<div poster=\"x:y\" style=\"color: red\">Test</div>"));
+        rows.add(new row("poster is a link by default", "<div poster=\"x:y\" style=\"color: red\">Test</div>", sanitize.policy()).gives("<div style=\"color: red\">Test</div>"));
+        rows.add(new row("unknown_schemes allows spotify:", "<div><a href=\"spotify:track:12345\"><img src=\"cid:1234567\"></a></div>",
+            sanitize.policy { unknown_schemes(); }).gives("<div><a href=\"spotify:track:12345\"><img src=\"cid:1234567\"></a></div>"));
+        rows.add(new row("javascript: is still blocked", "<div><a href=\"javascript:alert(document.title)\"><img src=\"cid:1234567\"/></a></div>",
+            sanitize.policy { unknown_schemes(); }).gives("<div><a><img src=\"cid:1234567\"></a></div>"));
+        rows.add(new row("an event handler is not a scheme", "<p onFoo=\"123\">HELLO</p>", sanitize.policy { unknown_schemes(); }).gives("<p>HELLO</p>"));
+        rows.add(new row("data: on a link goes", "<a href=\"data:image/gif;base64,123\">icon.gif</a>", sanitize.policy()).gives("<a>icon.gif</a>"));
+        rows.add(new row("data: on an image stays", "<img src=\"data:image/gif;base64,R0lGOD\">", sanitize.policy()).gives("<img src=\"data:image/gif;base64,R0lGOD\">"));
+        rows.add(new row("data_links_on", "<a href=\"data:image/gif;base64,123\">icon.gif</a>", sanitize.policy { data_links_on("a"); }).gives("<a href=\"data:image/gif;base64,123\">icon.gif</a>"));
+        rows.add(new row("schemes() replaces the list", "<a href=\"mailto:x@y\">m</a><a href=\"https://x\">h</a><a href=\"/rel\">r</a>",
+            sanitize.policy { schemes("http", "https"); }).gives("<a>m</a><a href=\"https://x\">h</a><a href=\"/rel\">r</a>"));
+        rows.add(new row("blanks inside a scheme do not hide it", "<a href=\"java&#9;script:alert(1)\">x</a><a href=\" https://ok\">y</a>",
+            sanitize.policy()).gives("<a>x</a><a href=\"https://ok\">y</a>"));
+        rows.add(new row("a value that could end a comment or a raw-text element goes", "<a title=\"--><img src=x onerror=alert(1)>\" class=\"</style>\">x</a>",
+            sanitize.policy()).gives("<a>x</a>"));
+        expect(check(rows)).should_be("");
+    }
+    test "DOM clobbering: ids and names that shadow document or form properties go" {
+        rows := new list<row>();
+        rows.add(new row("name=implementation", "<img src=\"x\" name=\"implementation\">", sanitize.policy()).gives("<img src=\"x\">"));
+        rows.add(new row("name=createNodeIterator", "<img src=\"x\" name=\"createNodeIterator\">", sanitize.policy()).gives("<img src=\"x\">"));
+        rows.add(new row("name=getElementById", "<img src=\"x\" name=\"getElementById\">", sanitize.policy()).gives("<img src=\"x\">"));
+        rows.add(new row("id=location", "<a href=\"x\" id=\"location\">click</a>", sanitize.policy()).gives("<a href=\"x\">click</a>"));
+        rows.add(new row("name=submit on a form's input", "<form><input name=\"submit\"><input name=\"username\"></form>", sanitize.policy()).gives("<form><input><input name=\"username\"></form>"));
+        rows.add(new row("an ordinary id stays", "<p id=\"intro\">x</p>", sanitize.policy()).gives("<p id=\"intro\">x</p>"));
+        expect(check(rows)).should_be("");
+    }
+    test "what the defaults do with the classic payloads (DOMPurify's secure-by-default rows)" {
+        rows := new list<row>();
+        rows.add(new row("style inside option", "<a>123</a><option><style><img src=x onerror=alert(1)>", full()).gives("<a>123</a><option></option>"));
+        rows.add(new row("style breaking out of option", "<option><style></option></select><b><img src=xx: onerror=alert(1)></style></option>", full()).gives("<option></option>").gives(""));
+        rows.add(new row("iframe and script inside option", "<option><iframe></select><b><script>alert(1)</script>", full()).gives("<option></option>").gives(""));
+        rows.add(new row("nested style tags", "<b><style><style/><img src=xx: onerror=alert(1)>", full()).gives("<b></b>"));
+        rows.add(new row("template content is sanitized and kept", "1<template><s>000</s></template>2", full()).gives("1<template><s>000</s></template>2"));
+        rows.add(new row("entities round trip", "<i>&amp;amp; &lt;</i>", full()).gives("<i>&amp;amp; &lt;</i>"));
+        rows.add(new row("valid HTML is untouched", "<p>Hello<b> World</b></p>", full()).gives("<p>Hello<b> World</b></p>"));
+        rows.add(new row("MathML in a link", "<a><math><mi>x</mi></math></a>", full()).gives("<a><math><mi>x</mi></math></a>"));
+        rows.add(new row("a declarative shadow root loses its attribute", "<div><template shadowroot=open><img src=x onerror=alert(3)></template></div>", full()).gives("<div><template><img src=\"x\"></template></div>"));
+        rows.add(new row("leading blanks stay", "  <b>x</b>", full()).gives("  <b>x</b>"));
+        rows.add(new row("a text without a tag is handed back as it is", "a & b > c", full()).gives("a & b > c"));
+        rows.add(new row("a text with a lone < is parsed and written back", "a < b & c", full()).gives("a &lt; b &amp; c"));
+        rows.add(new row("the patch directives: for outside label and output", "<div for=\"account-panel\">x</div><label for=\"email\">Email</label>", full()).gives("<div>x</div><label for=\"email\">Email</label>"));
+        rows.add(new row("patchsrc never", "<div patchsrc=\"//evil.example/p\">x</div>", sanitize.policy { allow_attribute("patchsrc"); }).gives("<div>x</div>"));
+        rows.add(new row("processing instructions (bogus comments) go", "<section><?start name=\"g\">hi<?end></section>", full()).gives("<section>hi</section>"));
+        rows.add(new row("an attribute value is trimmed", "<a href=\"  /x  \" title=\" t \">y</a>", full()).gives("<a href=\"/x\" title=\"t\">y</a>"));
+        rows.add(new row("the value attribute is not", "<input value=\" x \">", full()).gives("<input value=\" x \">"));
+        expect(check(rows)).should_be("");
+    }
+    test "mXSS regressions: the payload never survives" {
+        payloads := new list<string>();
+        payloads.add("<svg></p><style><a id=\"</style><img src=1 onerror=alert(1)>\"></svg>");
+        payloads.add("<math><mtext><table><mglyph><style><img src onerror=alert(1)>");
+        payloads.add("<math><annotation-xml encoding=\"text/html\"><xmp><img src=x onerror=alert(1)></xmp></annotation-xml></math>");
+        payloads.add("<svg><foreignobject><xmp><img src=x onerror=alert(1)></xmp></foreignobject></svg>");
+        payloads.add("<noscript><p title=\"</noscript><img src=x onerror=alert(1)>\">");
+        payloads.add("<noembed><img src=x onerror=alert(1)></noembed>");
+        payloads.add("<style>a[href=\"</style><img src=x onerror=alert(1)>\"]{}</style>");
+        payloads.add("<form id=\"evil\" action=\"javascript:alert(1)\"></form><input form=\"evil\" type=\"submit\">");
+        payloads.add("<table><script>alert(1)</script></table>");
+        payloads.add("<İmg src=x onerror=alert(1)>");
+        payloads.add("<svg><p><style><img src=x onerror=alert(1)></style></p></svg>");
+        payloads.add("<select><option><img src=x onerror=alert(1)></option><selectedcontent></selectedcontent></select>");
+        failed := new list<string>();
+        rules := full();
+        foreach(p in payloads) {
+            clean : string = rules.apply(p);
+            // parsed again, as a browser would: no element may carry an on* attribute, a script or a javascript: link
+            again := html5.parse_fragment(clean, "body");
+            foreach(e in again.descendants()) {
+                if(io_strings.to_lower(e.tag_name) == "script") {
+                    failed.add(p + " -> " + clean + " (a script)");
+                }
+                foreach(a in e.attributes) {
+                    if(io_strings.to_lower(a.name).starts_with("on")) {
+                        failed.add(p + " -> " + clean + " (" + a.name + ")");
+                    }
+                    if(io_strings.to_lower(sanitize_rules.compact(a.value)).starts_with("javascript:")) {
+                        failed.add(p + " -> " + clean + " (" + a.name + " is a script link)");
+                    }
+                }
+            }
+            if(io_strings.contains(clean, "form=\"evil\"")) {
+                failed.add(p + " -> " + clean + " (form association)");
+            }
+        }
+        expect(io_strings.join(failed, "\n")).should_be("");
+        deep := new string_builder("");
+        for(k : _int64 = 0; k < 200; k++) {
+            deep.append("<table>");
+        }
+        expect(rules.apply(deep.build()).size() >= 0, "200 nested tables are handled");
+    }
+    test "the tree: the clean nodes as an html5 fragment" {
+        expect(sanitize.tree("<a>123<b>456<script>alert(1)</script></b></a>").to_html()).should_be("<a>123<b>456</b></a>");
+        frag := sanitize.tree("123");
+        expect(frag.nodes().size()).should_be(1);
+        expect(frag.text()).should_be("123");
+        expect(sanitize.tree("<p>a</p><p>b</p>") { only("p"); }.select("p").size()).should_be(2);
+    }
+}

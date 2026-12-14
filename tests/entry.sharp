@@ -1,0 +1,4 @@
+mod sanitize_tests;
+
+/** the tests of the package: sanitize.vectors, sanitize.options, sanitize.api */
+tests "sanitize" { }

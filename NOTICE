@@ -1,0 +1,18 @@
+sanitize for Sharp
+Copyright 2026 the sanitize package authors
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This package is a port. The work it is ported from and its notice:
+
+--------------------------------------------------------------------------------
+DOMPurify (https://github.com/cure53/DOMPurify) - the rules (the allow lists, the link rule, the namespace
+checks, the mXSS protections, the options) and the test vectors in tests/data/dompurify-vectors.json
+
+Copyright (c) Cure53 and other contributors
+Released under the Apache license 2.0 and Mozilla Public License 2.0; this port takes the Apache License 2.0
+side of that dual license. The license text is in tests/data/LICENSE-DOMPurify (it is the same license as
+this package's LICENSE).
+
+The vectors file is DOMPurify's test/fixtures/expect.mjs rewritten as JSON (every case with its index, title,
+payload and the list of accepted outputs); nothing in it was changed.
+--------------------------------------------------------------------------------

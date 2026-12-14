@@ -1,0 +1,171 @@
+mod sanitize;
+
+import ( std.io, html5 )
+
+/**
+ * HTML from an untrusted source made safe to show: an allowlist of elements, attributes and link schemes over
+ * the tree the html5 package builds, written back by html5's serializer. The rules are DOMPurify's.
+ *
+ *     clean := sanitize.html(dirty);                                     // HTML only; SVG and MathML are off
+ *     clean := sanitize.html(dirty) { allow("iframe"); forbid("style"); svg(); };
+ *     text := sanitize.text(untrusted);                                  // escaped: no markup at all
+ *
+ *     p := sanitize.policy { only("p", "a", "em", "strong", "code", "pre"); allow_attribute("a", "href"); };
+ *     clean := p.apply(dirty);                                           // the same policy for every text
+ *     tree := p.tree(dirty);                                             // the clean nodes, an html5 fragment
+ *     p.on_element { e -> if(e.name() == "a") { e.set_attribute("rel", "noopener"); } };
+ *
+ * What goes: scripts, event handlers (`onclick`), `javascript:` and unknown links, `<style>`, `<iframe>`,
+ * `<object>`, `<embed>`, comments, elements and attributes outside the lists, anything in a namespace where a
+ * conformant parser would never put it, and text that would turn into markup when the result is parsed again.
+ * What stays: the HTML of articles, comments and messages (`<p>`, `<a href>`, `<img src>`, lists, tables, ...),
+ * `data-*` and `aria-*` attributes, `data:` images, the text of a removed element (`<foo>x</foo>` gives `x`).
+ *
+ * Inside the blocks the words `only`, `allow`, `forbid`, `allow_attribute`, `only_attributes`, `forbid_attribute`,
+ * `svg`, `mathml`, `comments`, `drop_content`, `drop_content_of`, `keep_content_of`, `no_data_attributes`,
+ * `no_aria_attributes`, `plain_value`, `data_links_on`, `schemes`, `unknown_schemes`, `on_element` and
+ * `on_attribute` act on the policy being built; the class `policy` has them as functions, so a policy can also be
+ * built step by step. The lower layer is public: `sanitizer` walks a tree, `sanitize_rules` holds the character
+ * rules, `sanitize_lists` the default lists.
+ *
+ * Python's analogues are bleach and nh3, Java's the OWASP java-html-sanitizer and jsoup's Safelist, Go's bluemonday,
+ * JavaScript's DOMPurify, whose rules and test vectors this follows. Everything is static.
+ */
+@suppress("W1001")
+class sanitize {
+    /** `dirty` sanitized with the defaults: HTML elements and attributes, safe links, no SVG or MathML */
+    static def html(dirty: string) : string {
+        return new sanitize#policy().apply(dirty);
+    }
+
+    /** `dirty` sanitized with the defaults changed by the block (only(), allow(), forbid(), svg() ...) */
+    static def html(dirty: string, block: ()()) : string {
+        return policy(block).apply(dirty);
+    }
+
+    /** `dirty` sanitized with `rules` */
+    static def html(dirty: string, rules: policy) : string {
+        return rules.apply(dirty);
+    }
+
+    /** `untrusted` as text that shows as it is: `&`, `<`, `>`, `"` and `'` written as character references */
+    static def text(untrusted: string) : string {
+        return sanitize_rules.escape(untrusted);
+    }
+
+    /** the default policy, to be changed with its functions */
+    static def policy() : policy {
+        return new sanitize#policy();
+    }
+
+    /** a policy filled by the block: inside it only(), allow(), forbid() and the other words act on this policy */
+    static def policy(block: ()()) : policy {
+        made := new sanitize#policy();
+        sanitize#policy.building.add(made);
+        try {
+            block();
+        } finally {
+            sanitize#policy.building.pop_last();
+        }
+        return made;
+    }
+
+    /** `dirty` sanitized with the defaults, as the html5 nodes of the body */
+    static def tree(dirty: string) : html_fragment {
+        return new sanitize#policy().tree(dirty);
+    }
+
+    /** `dirty` sanitized with the block's policy, as the html5 nodes of the body */
+    static def tree(dirty: string, block: ()()) : html_fragment {
+        return policy(block).tree(dirty);
+    }
+}
+
+/* ---------------------------------------------------------------- the words inside sanitize.policy { } */
+
+/** inside a policy block: these elements and no others */
+def only(a: string) : policy { return policy.current().only(a); }
+def only(a: string, b: string) : policy { return policy.current().only(a, b); }
+def only(a: string, b: string, c: string) : policy { return policy.current().only(a, b, c); }
+def only(a: string, b: string, c: string, d: string) : policy { return policy.current().only(a, b, c, d); }
+def only(a: string, b: string, c: string, d: string, e: string) : policy { return policy.current().only(a, b, c, d, e); }
+def only(a: string, b: string, c: string, d: string, e: string, f: string) : policy { return policy.current().only(a, b, c, d, e, f); }
+def only(a: string, b: string, c: string, d: string, e: string, f: string, g: string) : policy { return policy.current().only(a, b, c, d, e, f, g); }
+def only(a: string, b: string, c: string, d: string, e: string, f: string, g: string, h: string) : policy { return policy.current().only(a, b, c, d, e, f, g, h); }
+def only(tags: list<string>) : policy { return policy.current().only(tags); }
+
+/** inside a policy block: these elements too */
+def allow(a: string) : policy { return policy.current().allow(a); }
+def allow(a: string, b: string) : policy { return policy.current().allow(a, b); }
+def allow(a: string, b: string, c: string) : policy { return policy.current().allow(a, b, c); }
+def allow(a: string, b: string, c: string, d: string) : policy { return policy.current().allow(a, b, c, d); }
+def allow(a: string, b: string, c: string, d: string, e: string) : policy { return policy.current().allow(a, b, c, d, e); }
+def allow(a: string, b: string, c: string, d: string, e: string, f: string) : policy { return policy.current().allow(a, b, c, d, e, f); }
+def allow(tags: list<string>) : policy { return policy.current().allow(tags); }
+
+/** inside a policy block: never these elements */
+def forbid(a: string) : policy { return policy.current().forbid(a); }
+def forbid(a: string, b: string) : policy { return policy.current().forbid(a, b); }
+def forbid(a: string, b: string, c: string) : policy { return policy.current().forbid(a, b, c); }
+def forbid(a: string, b: string, c: string, d: string) : policy { return policy.current().forbid(a, b, c, d); }
+def forbid(a: string, b: string, c: string, d: string, e: string) : policy { return policy.current().forbid(a, b, c, d, e); }
+def forbid(a: string, b: string, c: string, d: string, e: string, f: string) : policy { return policy.current().forbid(a, b, c, d, e, f); }
+def forbid(tags: list<string>) : policy { return policy.current().forbid(tags); }
+
+/** inside a policy block: this attribute too, on every element */
+def allow_attribute(name: string) : policy { return policy.current().allow_attribute(name); }
+/** inside a policy block: the attribute `name` on the element `tag` */
+def allow_attribute(tag: string, name: string) : policy { return policy.current().allow_attribute(tag, name); }
+/** inside a policy block: the attributes `name` and `other` on the element `tag` */
+def allow_attribute(tag: string, name: string, other: string) : policy { return policy.current().allow_attribute(tag, name, other); }
+/** inside a policy block: these attributes too, on every element */
+def allow_attributes(names: list<string>) : policy { return policy.current().allow_attributes(names); }
+
+/** inside a policy block: these attributes and no others */
+def only_attributes(a: string) : policy { return policy.current().only_attributes(a); }
+def only_attributes(a: string, b: string) : policy { return policy.current().only_attributes(a, b); }
+def only_attributes(a: string, b: string, c: string) : policy { return policy.current().only_attributes(a, b, c); }
+def only_attributes(a: string, b: string, c: string, d: string) : policy { return policy.current().only_attributes(a, b, c, d); }
+def only_attributes(a: string, b: string, c: string, d: string, e: string) : policy { return policy.current().only_attributes(a, b, c, d, e); }
+def only_attributes(a: string, b: string, c: string, d: string, e: string, f: string) : policy { return policy.current().only_attributes(a, b, c, d, e, f); }
+def only_attributes(names: list<string>) : policy { return policy.current().only_attributes(names); }
+
+/** inside a policy block: never these attributes */
+def forbid_attribute(name: string) : policy { return policy.current().forbid_attribute(name); }
+def forbid_attribute(a: string, b: string) : policy { return policy.current().forbid_attribute(a, b); }
+def forbid_attribute(a: string, b: string, c: string) : policy { return policy.current().forbid_attribute(a, b, c); }
+
+/** inside a policy block: SVG elements and attributes too */
+def svg() : policy { return policy.current().svg(); }
+/** inside a policy block: MathML elements and attributes too */
+def mathml() : policy { return policy.current().mathml(); }
+/** inside a policy block: comments stay */
+def comments() : policy { return policy.current().comments(); }
+/** inside a policy block: a removed element takes its content with it */
+def drop_content() : policy { return policy.current().drop_content(); }
+/** inside a policy block: the content of this element goes with it */
+def drop_content_of(tag: string) : policy { return policy.current().drop_content_of(tag); }
+def drop_content_of(a: string, b: string) : policy { return policy.current().drop_content_of(a, b); }
+def drop_content_of(a: string, b: string, c: string) : policy { return policy.current().drop_content_of(a, b, c); }
+/** inside a policy block: the content of this element stays when it is removed */
+def keep_content_of(tag: string) : policy { return policy.current().keep_content_of(tag); }
+/** inside a policy block: data-* attributes go */
+def no_data_attributes() : policy { return policy.current().no_data_attributes(); }
+/** inside a policy block: aria-* attributes go */
+def no_aria_attributes() : policy { return policy.current().no_aria_attributes(); }
+/** inside a policy block: the value of this attribute is never a link */
+def plain_value(name: string) : policy { return policy.current().plain_value(name); }
+/** inside a policy block: this element may carry a data: link */
+def data_links_on(tag: string) : policy { return policy.current().data_links_on(tag); }
+/** inside a policy block: the link schemes allowed, instead of the default list */
+def schemes(a: string) : policy { return policy.current().schemes(a); }
+def schemes(a: string, b: string) : policy { return policy.current().schemes(a, b); }
+def schemes(a: string, b: string, c: string) : policy { return policy.current().schemes(a, b, c); }
+def schemes(a: string, b: string, c: string, d: string) : policy { return policy.current().schemes(a, b, c, d); }
+def schemes(names: list<string>) : policy { return policy.current().schemes(names); }
+/** inside a policy block: unknown link schemes are allowed (never javascript: or data:) */
+def unknown_schemes() : policy { return policy.current().unknown_schemes(); }
+/** inside a policy block: `hook` runs for every element that stays */
+def on_element(hook: (html_element)()) : policy { return policy.current().on_element(hook); }
+/** inside a policy block: `hook` decides about every attribute */
+def on_attribute(hook: (html_element, string, string)(bool)) : policy { return policy.current().on_attribute(hook); }

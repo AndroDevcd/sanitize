@@ -1,0 +1,382 @@
+mod sanitize;
+
+import ( std.io )
+
+/**
+ * The character rules of the sanitizer: what a safe link looks like, what a `data-` or `aria-` name is, which
+ * text looks like markup, which comment or attribute value could break out of its place when the output is
+ * parsed again. They are DOMPurify's regular expressions (src/regexp.js) written as scans over the UTF-8
+ * bytes, so they cost nothing to set up and no engine is needed.
+ *
+ *     sanitize_rules.is_data_attribute("data-id")        true
+ *     sanitize_rules.compact(" java\tscript:x")          "javascript:x"   (the blanks a browser ignores, removed)
+ *     sanitize_rules.looks_like_markup("a <b> c")        true
+ *
+ * Everything is static; a program uses them only when it writes its own checks.
+ */
+class sanitize_rules {
+    private static def is_letter(c: _int64) : bool {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    }
+
+    private static def is_digit(c: _int64) : bool {
+        return c >= '0' && c <= '9';
+    }
+
+    /** a word character of a regular expression: a letter, a digit or `_` */
+    static def is_word(c: _int64) : bool {
+        return is_letter(c) || is_digit(c) || c == '_';
+    }
+
+    /** the byte at `at`, as 0..255 */
+    private static def byte_at(d: _int8[], at: _int64) : _int64 {
+        return d[at] & 255;
+    }
+
+    /** `text` without the characters a browser skips inside a link: U+0000-U+0020, U+00A0, U+1680, U+180E, U+2000-U+2029, U+205F, U+3000 */
+    static def compact(text: string) : string {
+        d : _int8[] = text.data!!;
+        n : _int64 = sizeof(d);
+        out := new char_buffer(n + 1);
+        k : _int64 = 0;
+        while(k < n) {
+            b : _int64 = byte_at(d, k);
+            if(b <= 32) {
+                k++;
+                continue;
+            }
+            if(b == 0xC2 && k + 1 < n && byte_at(d, k + 1) == 0xA0) {
+                k += 2;
+                continue;
+            }
+            if(b == 0xE1 && k + 2 < n) {
+                b1 : _int64 = byte_at(d, k + 1);
+                b2 : _int64 = byte_at(d, k + 2);
+                if((b1 == 0x9A && b2 == 0x80) || (b1 == 0xA0 && b2 == 0x8E)) {
+                    k += 3;
+                    continue;
+                }
+            }
+            if(b == 0xE2 && k + 2 < n) {
+                b1 : _int64 = byte_at(d, k + 1);
+                b2 : _int64 = byte_at(d, k + 2);
+                if((b1 == 0x80 && b2 >= 0x80 && b2 <= 0xA9) || (b1 == 0x81 && b2 == 0x9F)) {
+                    k += 3;
+                    continue;
+                }
+            }
+            if(b == 0xE3 && k + 2 < n && byte_at(d, k + 1) == 0x80 && byte_at(d, k + 2) == 0x80) {
+                k += 3;
+                continue;
+            }
+            out.append_char(d[k]);
+            k++;
+        }
+        return out.build();
+    }
+
+    /** `text` without blanks, tabs, line ends and form feeds at either end, and without a no-break space there (what a browser's trim does) */
+    static def trim(text: string) : string {
+        d : _int8[] = text.data!!;
+        n : _int64 = sizeof(d);
+        start : _int64 = 0;
+        end : _int64 = n;
+        while(start < end) {
+            b : _int64 = byte_at(d, start);
+            if(b == 32 || b == 9 || b == 10 || b == 13 || b == 12 || b == 11) {
+                start++;
+            } else if(b == 0xC2 && start + 1 < end && byte_at(d, start + 1) == 0xA0) {
+                start += 2;
+            } else if(b == 0xEF && start + 2 < end && byte_at(d, start + 1) == 0xBB && byte_at(d, start + 2) == 0xBF) {
+                start += 3;
+            } else {
+                break;
+            }
+        }
+        while(end > start) {
+            b : _int64 = byte_at(d, end - 1);
+            if(b == 32 || b == 9 || b == 10 || b == 13 || b == 12 || b == 11) {
+                end--;
+            } else if(b == 0xA0 && end - 2 >= start && byte_at(d, end - 2) == 0xC2) {
+                end -= 2;
+            } else if(b == 0xBF && end - 3 >= start && byte_at(d, end - 2) == 0xBB && byte_at(d, end - 3) == 0xEF) {
+                end -= 3;
+            } else {
+                break;
+            }
+        }
+        if(start == 0 && end == n) {
+            return text;
+        }
+        return text.substring(start, end);
+    }
+
+    /** the blanks, tabs and line ends `text` starts with (the parser drops them in front of the first element) */
+    static def leading_whitespace(text: string) : string {
+        d : _int8[] = text.data!!;
+        n : _int64 = sizeof(d);
+        k : _int64 = 0;
+        while(k < n) {
+            b : _int64 = byte_at(d, k);
+            if(b == 32 || b == 9 || b == 10 || b == 13) {
+                k++;
+            } else {
+                break;
+            }
+        }
+        return text.substring(0, k);
+    }
+
+    /**
+     * True when a compacted link may stay: it names one of `schemes` (case does not matter), or it does not
+     * start with a letter (a path, `#top`, `?q`, a digit), or its leading run of letters, `+`, `.` and `-` is not
+     * followed by a colon (a plain word, a relative path). An empty text is not a link at all: false.
+     */
+    static def is_allowed_uri(compact_value: string, schemes: hash_map<string, bool>) : bool {
+        d : _int8[] = compact_value.data!!;
+        n : _int64 = sizeof(d);
+        if(n == 0) {
+            return false;
+        }
+        first : _int64 = byte_at(d, 0);
+        if(!is_letter(first)) {
+            return true;
+        }
+        k : _int64 = 0;
+        while(k < n) {
+            c : _int64 = byte_at(d, k);
+            if(is_letter(c) || c == '+' || c == '.' || c == '-') {
+                k++;
+            } else {
+                break;
+            }
+        }
+        if(k == n) {
+            return true;
+        }
+        if(byte_at(d, k) != ':') {
+            return true;
+        }
+        scheme : string = io_strings.to_lower(compact_value.substring(0, k));
+        return schemes.contains_key(scheme);
+    }
+
+    /** true for `data:` and for `...script:` links (javascript:, vbscript:, livescript:), case not mattering */
+    static def is_script_or_data(compact_value: string) : bool {
+        lower : string = io_strings.to_lower(compact_value);
+        if(lower.starts_with("data:")) {
+            return true;
+        }
+        colon : _int64 = io_strings.index_of(lower, ':');
+        if(colon < 6) {
+            return false;
+        }
+        scheme : string = lower.substring(0, colon);
+        if(!scheme.ends_with("script")) {
+            return false;
+        }
+        for(k : _int64 = 0; k < colon - 6; k++) {
+            if(!is_word(scheme.at(k).value)) {
+                return false;
+            }
+        }
+        return colon > 6;
+    }
+
+    /** true when `text` starts with `data:` as it is (no case folding: DOMPurify's `indexOf('data:') === 0`) */
+    static def starts_with_data(text: string) : bool {
+        return text.starts_with("data:");
+    }
+
+    /**
+     * True for a well-formed custom data attribute name: `data-` and then at least one character that is a letter,
+     * a digit, `_`, `-`, `.`, or a character from U+00B7 up (DOMPurify's /^data-[\-\w.·-￿]+$/).
+     */
+    static def is_data_attribute(name: string) : bool {
+        if(!name.starts_with("data-")) {
+            return false;
+        }
+        d : _int8[] = name.data!!;
+        n : _int64 = sizeof(d);
+        if(n == 5) {
+            return false;
+        }
+        k : _int64 = 5;
+        while(k < n) {
+            b : _int64 = byte_at(d, k);
+            if(b < 0x80) {
+                if(!(is_word(b) || b == '-' || b == '.')) {
+                    return false;
+                }
+                k++;
+            } else if(b == 0xC2) {
+                // U+0080 .. U+00BF: only U+00B7 and above pass
+                if(k + 1 >= n || byte_at(d, k + 1) < 0xB7) {
+                    return false;
+                }
+                k += 2;
+            } else if(b >= 0xC3 && b <= 0xDF) {
+                if(k + 1 >= n) {
+                    return false;
+                }
+                k += 2;
+            } else if(b >= 0xE0 && b <= 0xEF) {
+                if(k + 2 >= n) {
+                    return false;
+                }
+                k += 3;
+            } else {
+                // a four-byte character (above U+FFFF) or a stray byte
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** true for `aria-` and then at least one letter, digit, `_` or `-` */
+    static def is_aria_attribute(name: string) : bool {
+        if(!name.starts_with("aria-")) {
+            return false;
+        }
+        n : _int64 = name.size();
+        if(n == 5) {
+            return false;
+        }
+        for(k : _int64 = 5; k < n; k++) {
+            c : _int64 = name.at(k).value;
+            if(!(is_word(c) || c == '-')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** true when `text` holds `<` followed by `/`, `!` or a word character: something a parser would read as a tag or a comment */
+    static def looks_like_markup(text: string) : bool {
+        d : _int8[] = text.data!!;
+        n : _int64 = sizeof(d);
+        for(k : _int64 = 0; k + 1 < n; k++) {
+            if(d[k] == '<') {
+                c : _int64 = byte_at(d, k + 1);
+                if(c == '/' || c == '!' || is_word(c)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** true when `text` holds `<` followed by `/` or a word character (a tag) */
+    static def looks_like_tag(text: string) : bool {
+        d : _int8[] = text.data!!;
+        n : _int64 = sizeof(d);
+        for(k : _int64 = 0; k + 1 < n; k++) {
+            if(d[k] == '<') {
+                c : _int64 = byte_at(d, k + 1);
+                if(c == '/' || is_word(c)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * True for comment data the serializer writes but a parser ends early or reads as markup: a tag inside, a
+     * leading `>` or `->`, `-->` or `--!>` inside, a trailing `<!-`.
+     */
+    static def is_unsafe_comment(data: string) : bool {
+        if(looks_like_tag(data)) {
+            return true;
+        }
+        if(data.starts_with(">") || data.starts_with("->")) {
+            return true;
+        }
+        if(io_strings.contains(data, "-->") || io_strings.contains(data, "--!>")) {
+            return true;
+        }
+        return data.ends_with("<!-");
+    }
+
+    /** true when the text of a noscript / noembed / noframes element holds its own end tag */
+    static def closes_fallback_tag(inner_html: string) : bool {
+        lower : string = io_strings.to_lower(inner_html);
+        return io_strings.contains(lower, "</noscript") || io_strings.contains(lower, "</noembed")
+            || io_strings.contains(lower, "</noframes");
+    }
+
+    /**
+     * True for an attribute value that could end a comment or a raw-text element when the output is parsed
+     * again in another place: `-->`, `--!>`, `]>`, or `</` followed by style, script, title, xmp, textarea,
+     * noscript, iframe, noembed or noframes (case does not matter).
+     */
+    static def is_breakout_value(value: string) : bool {
+        if(io_strings.contains(value, "-->") || io_strings.contains(value, "--!>") || io_strings.contains(value, "]>")) {
+            return true;
+        }
+        lower : string = io_strings.to_lower(value);
+        at : _int64 = 0;
+        while(true) {
+            found : _int64 = index_of_text(lower, "</", at);
+            if(found < 0) {
+                return false;
+            }
+            rest : string = lower.substring(found + 2, lower.size());
+            if(rest.starts_with("style") || rest.starts_with("script") || rest.starts_with("title")
+                    || rest.starts_with("xmp") || rest.starts_with("textarea") || rest.starts_with("noscript")
+                    || rest.starts_with("iframe") || rest.starts_with("noembed") || rest.starts_with("noframes")) {
+                return true;
+            }
+            at = found + 1;
+        }
+        return false;
+    }
+
+    /** the position of `needle` in `text` at or after `from`, or -1 */
+    static def index_of_text(text: string, needle: string, from: _int64) : _int64 {
+        n : _int64 = text.size();
+        m : _int64 = needle.size();
+        for(k : _int64 = from; k + m <= n; k++) {
+            hit : bool = true;
+            for(j : _int64 = 0; j < m; j++) {
+                if(text.at(k + j).value != needle.at(j).value) {
+                    hit = false;
+                    break;
+                }
+            }
+            if(hit) {
+                return k;
+            }
+        }
+        return 0 - 1;
+    }
+
+    /** `text` with `&`, `<`, `>`, `"` and `'` written as character references: safe between tags and inside a quoted attribute */
+    static def escape(text: string) : string {
+        d : _int8[] = text.data!!;
+        n : _int64 = sizeof(d);
+        out := new char_buffer(n + 16);
+        start : _int64 = 0;
+        for(k : _int64 = 0; k < n; k++) {
+            c : _int64 = d[k];
+            replacement : string = "";
+            if(c == '&') {
+                replacement = "&amp;";
+            } else if(c == '<') {
+                replacement = "&lt;";
+            } else if(c == '>') {
+                replacement = "&gt;";
+            } else if(c == '"') {
+                replacement = "&quot;";
+            } else if(c == 39) {
+                replacement = "&#39;";
+            } else {
+                continue;
+            }
+            out.append_range(d, start, k).append(replacement);
+            start = k + 1;
+        }
+        out.append_range(d, start, n);
+        return out.build();
+    }
+}

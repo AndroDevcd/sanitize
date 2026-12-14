@@ -1,0 +1,372 @@
+mod sanitize;
+
+import ( std.io, html5 )
+
+/**
+ * A policy: what the sanitizer keeps. Made once, used for every text; every setting returns the policy, so
+ * they chain, and inside `sanitize.policy { ... }` the same words stand alone.
+ *
+ *     p := sanitize.policy { only("p", "a", "em", "strong"); allow_attribute("a", "href"); };
+ *     p.apply(dirty)                   the clean HTML
+ *     p.tree(dirty)                    the clean nodes as an html5 fragment, for further work
+ *     p.clean(node)                    an html5 tree you already have, sanitized in place
+ *
+ *     p.allow("iframe")                one more element kept (DOMPurify's ADD_TAGS)
+ *     p.only("p", "a")                 these elements and no others (ALLOWED_TAGS)
+ *     p.forbid("style")                never this one, whatever else says (FORBID_TAGS)
+ *     p.allow_attribute("target")      one more attribute kept, on every element (ADD_ATTR)
+ *     p.allow_attribute("a", "target") ... on <a> only
+ *     p.only_attributes("href", "src") these attributes and no others (ALLOWED_ATTR)
+ *     p.forbid_attribute("style")      never this one (FORBID_ATTR)
+ *     p.svg()  p.mathml()              SVG / MathML elements and attributes too (off unless asked)
+ *     p.comments()                     comments stay (they go by default)
+ *     p.drop_content()                 a removed element takes its content with it (KEEP_CONTENT false)
+ *     p.drop_content_of("p")           ... only for this element (ADD_FORBID_CONTENTS)
+ *     p.keep_content_of("iframe")      ... never for this element
+ *     p.no_data_attributes()           data-* go (ALLOW_DATA_ATTR false);  p.no_aria_attributes() the same for aria-*
+ *     p.plain_value("x-icon")          the value of this attribute is never a link, so it is kept as it is (ADD_URI_SAFE_ATTR)
+ *     p.data_links_on("object")        <object> may carry a data: link (ADD_DATA_URI_TAGS)
+ *     p.schemes("http", "https")       the link schemes allowed, instead of the default list
+ *     p.unknown_schemes()              a scheme nobody knows (spotify:) is allowed; javascript: and data: still are not
+ *     p.on_element { e -> ... }        runs for every element that stays, after its attributes were checked
+ *     p.on_attribute { e, name, value -> ... : bool }   true keeps an attribute the lists would drop, false drops one they would keep
+ *
+ * The rules are DOMPurify's: an element outside the allow list is removed and its content moves up (unless it is
+ * one of those whose content goes with it: script, style, iframe, ...); an attribute outside the list is removed;
+ * `href`, `src`, `action` and the like may only name http, https, ftp, mailto, tel and a few more schemes, and
+ * `data:` only on images, audio and video; `data-*` and `aria-*` are allowed; comments are removed; an element
+ * in the wrong namespace (an <svg> child that only MathML knows, a <math> inside <svg> without an integration
+ * point) is removed; an element whose text would be read as markup when parsed again (a <style> holding `</style><img onerror>`)
+ * is removed; ids and names that would shadow a property of `document` or of a `<form>` are removed.
+ *
+ * A policy holds no state about a text; one policy serves any number of calls, from one thread at a time.
+ *
+ * Python's analogues are bleach's Cleaner and nh3's clean(); Java's is OWASP's PolicyFactory (java-html-sanitizer)
+ * and jsoup's Safelist; Go's is bluemonday's Policy. This is a port of DOMPurify's rules.
+ */
+class policy {
+    /** the policies being filled by a `sanitize.policy { }` block, innermost last */
+    static building : list<policy> = new list<policy>();
+
+    /** the elements kept, in lower case ("#text" and "#comment" for text and comments) */
+    allowed_tags : hash_map<string, bool>;
+    /** the attributes kept on every element, in lower case */
+    allowed_attributes : hash_map<string, bool>;
+    /** the attributes kept on one element: "tag name" -> attribute names */
+    allowed_on : hash_map<string, hash_map<string, bool> > = new hash_map<string, hash_map<string, bool> >();
+    /** elements removed whatever else says */
+    forbidden_tags : hash_map<string, bool> = new hash_map<string, bool>();
+    /** attributes removed whatever else says */
+    forbidden_attributes : hash_map<string, bool> = new hash_map<string, bool>();
+    /** elements whose content is removed with them */
+    forbidden_contents : hash_map<string, bool>;
+    /** elements whose src / href may be a data: link */
+    data_uri_tags : hash_map<string, bool>;
+    /** attributes whose value is never a link */
+    uri_safe_attributes : hash_map<string, bool>;
+    /** the link schemes allowed */
+    allowed_schemes : hash_map<string, bool>;
+    /** names an id or name attribute may not have */
+    clobbering : hash_map<string, bool>;
+    /** true while the content of a removed element is kept */
+    keep_content : bool = true;
+    /** true while data-* attributes are kept */
+    data_attributes : bool = true;
+    /** true while aria-* attributes are kept */
+    aria_attributes : bool = true;
+    /** true while a scheme outside the list is allowed (never javascript: or data:) */
+    unknown_schemes_allowed : bool = false;
+    /** true while SVG is on */
+    svg_on : bool = false;
+    /** true while MathML is on */
+    mathml_on : bool = false;
+    /** the hook run for every element that stays, or null */
+    element_hook : (html_element)()? = null;
+    /** the hook asked about every attribute, or null */
+    attribute_hook : (html_element, string, string)(bool)? = null;
+
+    /** DOMPurify's defaults for HTML, without SVG and MathML */
+    policy() {
+        allowed_tags = sanitize_lists.set_of(sanitize_lists.html_tags());
+        allowed_tags.put("#text", true);
+        allowed_attributes = sanitize_lists.set_of(sanitize_lists.html_attributes());
+        forbidden_contents = sanitize_lists.set_of(sanitize_lists.forbid_contents());
+        data_uri_tags = sanitize_lists.set_of(sanitize_lists.data_uri_tags());
+        uri_safe_attributes = sanitize_lists.set_of(sanitize_lists.uri_safe_attributes());
+        allowed_schemes = sanitize_lists.set_of(sanitize_lists.schemes());
+        clobbering = sanitize_lists.set_of(sanitize_lists.clobbering_names());
+    }
+
+    /** the policy a `sanitize.policy { }` block is filling. Throws illegal_state_exception outside a block. */
+    static def current() : policy {
+        if(building.size() == 0) {
+            throw new illegal_state_exception("sanitize: only(), allow(), forbid() and the other words belong inside sanitize.policy { } or sanitize.html(text) { }");
+        }
+        return building.last();
+    }
+
+    /* ---------------------------------------------------------------- elements */
+
+    /** these elements are kept, and no others ("#text" is added while content is kept; "#comment" keeps comments) */
+    def only(tags: list<string>) : self {
+        allowed_tags = new hash_map<string, bool>();
+        foreach(tag in tags) {
+            allowed_tags.put(io_strings.to_lower(tag), true);
+        }
+        if(keep_content) {
+            allowed_tags.put("#text", true);
+        }
+        return self;
+    }
+
+    def only(a: string) : self { return only(list_of<string>(new string[] { a })); }
+    def only(a: string, b: string) : self { return only(list_of<string>(new string[] { a, b })); }
+    def only(a: string, b: string, c: string) : self { return only(list_of<string>(new string[] { a, b, c })); }
+    def only(a: string, b: string, c: string, d: string) : self { return only(list_of<string>(new string[] { a, b, c, d })); }
+    def only(a: string, b: string, c: string, d: string, e: string) : self { return only(list_of<string>(new string[] { a, b, c, d, e })); }
+    def only(a: string, b: string, c: string, d: string, e: string, f: string) : self { return only(list_of<string>(new string[] { a, b, c, d, e, f })); }
+    def only(a: string, b: string, c: string, d: string, e: string, f: string, g: string) : self { return only(list_of<string>(new string[] { a, b, c, d, e, f, g })); }
+    def only(a: string, b: string, c: string, d: string, e: string, f: string, g: string, h: string) : self { return only(list_of<string>(new string[] { a, b, c, d, e, f, g, h })); }
+
+    /** these elements are kept too */
+    def allow(tags: list<string>) : self {
+        foreach(tag in tags) {
+            allowed_tags.put(io_strings.to_lower(tag), true);
+        }
+        return self;
+    }
+
+    def allow(a: string) : self { return allow(list_of<string>(new string[] { a })); }
+    def allow(a: string, b: string) : self { return allow(list_of<string>(new string[] { a, b })); }
+    def allow(a: string, b: string, c: string) : self { return allow(list_of<string>(new string[] { a, b, c })); }
+    def allow(a: string, b: string, c: string, d: string) : self { return allow(list_of<string>(new string[] { a, b, c, d })); }
+    def allow(a: string, b: string, c: string, d: string, e: string) : self { return allow(list_of<string>(new string[] { a, b, c, d, e })); }
+    def allow(a: string, b: string, c: string, d: string, e: string, f: string) : self { return allow(list_of<string>(new string[] { a, b, c, d, e, f })); }
+
+    /** these elements are removed, whatever the allow list says */
+    def forbid(tags: list<string>) : self {
+        foreach(tag in tags) {
+            forbidden_tags.put(io_strings.to_lower(tag), true);
+        }
+        return self;
+    }
+
+    def forbid(a: string) : self { return forbid(list_of<string>(new string[] { a })); }
+    def forbid(a: string, b: string) : self { return forbid(list_of<string>(new string[] { a, b })); }
+    def forbid(a: string, b: string, c: string) : self { return forbid(list_of<string>(new string[] { a, b, c })); }
+    def forbid(a: string, b: string, c: string, d: string) : self { return forbid(list_of<string>(new string[] { a, b, c, d })); }
+    def forbid(a: string, b: string, c: string, d: string, e: string) : self { return forbid(list_of<string>(new string[] { a, b, c, d, e })); }
+    def forbid(a: string, b: string, c: string, d: string, e: string, f: string) : self { return forbid(list_of<string>(new string[] { a, b, c, d, e, f })); }
+
+    /** SVG elements and attributes are kept too (the namespace rules still apply) */
+    def svg() : self {
+        svg_on = true;
+        allow(sanitize_lists.svg_tags());
+        allow(sanitize_lists.svg_filter_tags());
+        allow_attributes(sanitize_lists.svg_attributes());
+        allow_attributes(sanitize_lists.xml_attributes());
+        return self;
+    }
+
+    /** MathML elements and attributes are kept too */
+    def mathml() : self {
+        mathml_on = true;
+        allow(sanitize_lists.mathml_tags());
+        allow_attributes(sanitize_lists.mathml_attributes());
+        allow_attributes(sanitize_lists.xml_attributes());
+        return self;
+    }
+
+    /** comments stay (those that could be read as markup are still removed) */
+    def comments() : self {
+        allowed_tags.put("#comment", true);
+        return self;
+    }
+
+    /* ---------------------------------------------------------------- attributes */
+
+    /** these attributes are kept on every element, and no others */
+    def only_attributes(names: list<string>) : self {
+        allowed_attributes = new hash_map<string, bool>();
+        foreach(name in names) {
+            allowed_attributes.put(io_strings.to_lower(name), true);
+        }
+        return self;
+    }
+
+    def only_attributes(a: string) : self { return only_attributes(list_of<string>(new string[] { a })); }
+    def only_attributes(a: string, b: string) : self { return only_attributes(list_of<string>(new string[] { a, b })); }
+    def only_attributes(a: string, b: string, c: string) : self { return only_attributes(list_of<string>(new string[] { a, b, c })); }
+    def only_attributes(a: string, b: string, c: string, d: string) : self { return only_attributes(list_of<string>(new string[] { a, b, c, d })); }
+    def only_attributes(a: string, b: string, c: string, d: string, e: string) : self { return only_attributes(list_of<string>(new string[] { a, b, c, d, e })); }
+    def only_attributes(a: string, b: string, c: string, d: string, e: string, f: string) : self { return only_attributes(list_of<string>(new string[] { a, b, c, d, e, f })); }
+
+    /** these attributes are kept too, on every element */
+    def allow_attributes(names: list<string>) : self {
+        foreach(name in names) {
+            allowed_attributes.put(io_strings.to_lower(name), true);
+        }
+        return self;
+    }
+
+    /** this attribute is kept too, on every element */
+    def allow_attribute(name: string) : self {
+        allowed_attributes.put(io_strings.to_lower(name), true);
+        return self;
+    }
+
+    /** the attribute `name` is kept on the element `tag` (and its value still has to be a safe link where that matters) */
+    def allow_attribute(tag: string, name: string) : self {
+        key : string = io_strings.to_lower(tag);
+        names := allowed_on.at(key);
+        if(names == null) {
+            names = new hash_map<string, bool>();
+            allowed_on.put(key, names!!);
+        }
+        names!!.put(io_strings.to_lower(name), true);
+        return self;
+    }
+
+    /** the attributes `name` and `other` are kept on the element `tag` */
+    def allow_attribute(tag: string, name: string, other: string) : self {
+        allow_attribute(tag, name);
+        return allow_attribute(tag, other);
+    }
+
+    /** these attributes are removed, whatever the allow list says */
+    def forbid_attribute(name: string) : self {
+        forbidden_attributes.put(io_strings.to_lower(name), true);
+        return self;
+    }
+
+    def forbid_attribute(a: string, b: string) : self { forbid_attribute(a); return forbid_attribute(b); }
+    def forbid_attribute(a: string, b: string, c: string) : self { forbid_attribute(a); forbid_attribute(b); return forbid_attribute(c); }
+
+    /** data-* attributes are removed */
+    def no_data_attributes() : self {
+        data_attributes = false;
+        return self;
+    }
+
+    /** aria-* attributes are removed */
+    def no_aria_attributes() : self {
+        aria_attributes = false;
+        return self;
+    }
+
+    /** the value of attribute `name` is plain text, never a link: it is kept whatever it holds */
+    def plain_value(name: string) : self {
+        uri_safe_attributes.put(io_strings.to_lower(name), true);
+        return self;
+    }
+
+    /** the element `tag` may carry a data: link in src / href / xlink:href */
+    def data_links_on(tag: string) : self {
+        data_uri_tags.put(io_strings.to_lower(tag), true);
+        return self;
+    }
+
+    /** the link schemes allowed, instead of the default list (http, https, ftp, ftps, mailto, tel, callto, sms, cid, xmpp, matrix) */
+    def schemes(names: list<string>) : self {
+        allowed_schemes = new hash_map<string, bool>();
+        foreach(name in names) {
+            allowed_schemes.put(io_strings.to_lower(name), true);
+        }
+        return self;
+    }
+
+    def schemes(a: string) : self { return schemes(list_of<string>(new string[] { a })); }
+    def schemes(a: string, b: string) : self { return schemes(list_of<string>(new string[] { a, b })); }
+    def schemes(a: string, b: string, c: string) : self { return schemes(list_of<string>(new string[] { a, b, c })); }
+    def schemes(a: string, b: string, c: string, d: string) : self { return schemes(list_of<string>(new string[] { a, b, c, d })); }
+
+    /** a link with a scheme outside the list is allowed (spotify:, fb:); javascript:, vbscript: and data: never are */
+    def unknown_schemes() : self {
+        unknown_schemes_allowed = true;
+        return self;
+    }
+
+    /* ---------------------------------------------------------------- content */
+
+    /** a removed element takes its content with it */
+    def drop_content() : self {
+        keep_content = false;
+        allowed_tags.remove("#text");
+        return self;
+    }
+
+    /** the content of this element goes with it when it is removed */
+    def drop_content_of(tag: string) : self {
+        forbidden_contents.put(io_strings.to_lower(tag), true);
+        return self;
+    }
+
+    def drop_content_of(a: string, b: string) : self { drop_content_of(a); return drop_content_of(b); }
+    def drop_content_of(a: string, b: string, c: string) : self { drop_content_of(a); drop_content_of(b); return drop_content_of(c); }
+
+    /** the content of this element stays when it is removed, although the default list says otherwise */
+    def keep_content_of(tag: string) : self {
+        forbidden_contents.remove(io_strings.to_lower(tag));
+        return self;
+    }
+
+    /* ---------------------------------------------------------------- hooks */
+
+    /** `hook` runs for every element that stays, after its attributes were checked; it may change the element or detach it */
+    def on_element(hook: (html_element)()) : self {
+        element_hook = hook;
+        return self;
+    }
+
+    /**
+     * `hook` is asked about every attribute (the element, the attribute's name in lower case, its value) in place
+     * of the lists and the link rule: true keeps it, false removes it. Two things are decided before the hook and
+     * never reach it: a value that could break out of its place (`-->`, `</script`) is removed, and so is an
+     * attribute named by forbid_attribute(). The hook may call `allows_attribute()` to get the lists' answer.
+     */
+    def on_attribute(hook: (html_element, string, string)(bool)) : self {
+        attribute_hook = hook;
+        return self;
+    }
+
+    /* ---------------------------------------------------------------- questions */
+
+    /** true when the element `tag` is kept by this policy */
+    def allows(tag: string) : bool {
+        key : string = io_strings.to_lower(tag);
+        if(forbidden_tags.contains_key(key)) {
+            return false;
+        }
+        return allowed_tags.contains_key(key) || (key == "tbody" && allowed_tags.contains_key("table"));
+    }
+
+    /** true when the attribute `name` with `value` stays on the element `tag` (DOMPurify's isValidAttribute) */
+    def allows_attribute(tag: string, name: string, value: string) : bool {
+        if(sanitize_rules.is_breakout_value(value)) {
+            return false;
+        }
+        lower_name : string = io_strings.to_lower(name);
+        if(lower_name == "attributename" && io_strings.contains(value, "href")) {
+            return false;
+        }
+        return sanitizer.is_valid_attribute(self, io_strings.to_lower(tag), lower_name, value);
+    }
+
+    /* ---------------------------------------------------------------- using it */
+
+    /** `dirty` sanitized: the clean HTML */
+    def apply(dirty: string) : string {
+        return sanitizer.to_html(self, dirty);
+    }
+
+    /** `dirty` sanitized, as the html5 nodes of the body (an html_fragment: select(), children(), to_html() ...) */
+    def tree(dirty: string) : html_fragment {
+        return sanitizer.to_fragment(self, dirty);
+    }
+
+    /** the children of `root` (an element, a fragment or a document's body) sanitized in place; `root` itself stays. Returns root. */
+    def clean(root: html_node) : html_node {
+        sanitizer.clean(self, root);
+        return root;
+    }
+}

@@ -1,0 +1,435 @@
+mod sanitize;
+
+import ( std.io, html5 )
+
+/**
+ * The walk: parses the text with html5 the way a browser does, goes through the body's nodes in document order
+ * and removes what the policy does not allow, then writes the body back with html5's serializer. Nothing is
+ * ever emitted that was not parsed; no text is cut or pasted.
+ *
+ *     sanitizer.to_html(policy, dirty)         the clean HTML
+ *     sanitizer.to_fragment(policy, dirty)     the clean nodes
+ *     sanitizer.clean(policy, root)            an existing tree, in place
+ *
+ * The order of the checks per node is DOMPurify's (src/purify.js, _sanitizeElements then _sanitizeAttributes):
+ * markup-bearing text in a raw-text element and risky comments; the allow list, with the content moved up; the
+ * namespace rules; the fallback elements (noscript, noembed, noframes) holding their own end tag; then every
+ * attribute from the last to the first: break-out values, the forbid list, the clobbering names, the allow
+ * list with data-* and aria-*, and for the rest the link rule. Everything is static.
+ */
+class sanitizer {
+    /** the clean HTML of `dirty` under `rules` */
+    static def to_html(rules: policy, dirty: string) : string {
+        if(io_strings.index_of(dirty, '<') < 0 && rules.element_hook == null) {
+            // nothing to do: DOMPurify hands a text without a tag back as it is
+            return dirty;
+        }
+        body := parse_body(dirty);
+        clean(rules, body);
+        return body.inner_html();
+    }
+
+    /** the clean nodes of `dirty` under `rules`, as a fragment */
+    static def to_fragment(rules: policy, dirty: string) : html_fragment {
+        body := parse_body(dirty);
+        clean(rules, body);
+        fragment := new html_fragment();
+        kids := new list<html_node>();
+        foreach(n in body.child_nodes) {
+            kids.add(n);
+        }
+        foreach(n in kids) {
+            fragment.append(n);
+        }
+        return fragment;
+    }
+
+    /** the body of `dirty` parsed as a document, with the leading blanks the parser drops put back */
+    static def parse_body(dirty: string) : html_element {
+        doc := html5.parse(dirty);
+        body := doc.body();
+        if(body == null) {
+            // a frameset document has none: an empty body stands in
+            made := new html_element("body", html_namespace.html);
+            root := doc.root();
+            if(root != null) {
+                root!!.append(made);
+            }
+            return made;
+        }
+        leading : string = sanitize_rules.leading_whitespace(dirty);
+        if(leading != "" && dirty.size() > 0) {
+            first := body!!.first_child();
+            if(first == null) {
+                body!!.append(new html_text(leading));
+            } else {
+                body!!.insert_before(new html_text(leading), first!!);
+            }
+        }
+        return body!!;
+    }
+
+    /** sanitizes the children of `root` in place under `rules`; `root` itself is not judged */
+    static def clean(rules: policy, root: html_node) {
+        walk_children(rules, root, root);
+    }
+
+    /** every child node of `parent`, in order; a removed node's hoisted children are visited in its place */
+    private static def walk_children(rules: policy, parent: html_node, root: html_node) {
+        k : _int64 = 0;
+        while(k < parent.child_nodes.size()) {
+            node := parent.child_nodes.at(k);
+            before : _int64 = parent.child_nodes.size();
+            removed : bool = sanitize_node(rules, node, root);
+            if(removed) {
+                // the node is gone; what took its place (hoisted children, or the next sibling) is at k now
+                continue;
+            }
+            if((node.parent_node as object) != (parent as object)) {
+                // a hook moved it away: whatever stands at k now is next
+                if(parent.child_nodes.size() < before) {
+                    continue;
+                }
+            }
+            if(node is html_element) {
+                e := node as html_element;
+                content := e.template_content;
+                if(content != null) {
+                    walk_children(rules, content!!, content!!);
+                }
+                walk_children(rules, e, root);
+            }
+            k++;
+        }
+    }
+
+    /** the name DOMPurify judges a node by: the lower-case tag name, "#text" or "#comment" */
+    private static def name_of(node: html_node) : string {
+        if(node is html_element) {
+            return io_strings.to_lower((node as html_element).tag_name);
+        }
+        if(node is html_text) {
+            return "#text";
+        }
+        if(node is html_comment) {
+            return "#comment";
+        }
+        return "#" + node.kind();
+    }
+
+    /** true when `node` has child nodes but no element among them */
+    private static def has_only_character_children(node: html_node) : bool {
+        if(node.child_nodes.size() == 0) {
+            return false;
+        }
+        foreach(child in node.child_nodes) {
+            if(child is html_element) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static def is_literal_text_tag(tag: string) : bool {
+        return tag == "style" || tag == "script" || tag == "xmp" || tag == "iframe" || tag == "noembed"
+            || tag == "noframes" || tag == "plaintext" || tag == "noscript";
+    }
+
+    private static def is_void_tag(tag: string) : bool {
+        return tag == "area" || tag == "base" || tag == "basefont" || tag == "bgsound" || tag == "br" || tag == "col"
+            || tag == "embed" || tag == "frame" || tag == "hr" || tag == "img" || tag == "input" || tag == "keygen"
+            || tag == "link" || tag == "meta" || tag == "param" || tag == "source" || tag == "track" || tag == "wbr";
+    }
+
+    /** DOMPurify's _isUnsafeNode: a node condemned whatever the lists say */
+    private static def is_unsafe(node: html_node, tag: string) : bool {
+        if(node is html_element) {
+            e := node as html_element;
+            // text that reads as markup once it is written raw and parsed again (the mXSS of raw-text elements)
+            if(has_only_character_children(e) && sanitize_rules.looks_like_markup(e.text())
+                    && sanitize_rules.looks_like_markup(e.inner_html())) {
+                return true;
+            }
+            // elements in a state the parser never produces (a tree built or changed by hand)
+            if(e.namespace == html_namespace.html) {
+                if(is_void_tag(tag)) {
+                    return e.child_nodes.size() > 0;
+                }
+                literal : bool = is_literal_text_tag(tag);
+                if(literal || tag == "textarea" || tag == "title") {
+                    if(e.children().size() > 0) {
+                        return true;
+                    }
+                    if(literal && sanitize_rules.looks_like_markup(e.text())) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if(node is html_comment) {
+            return sanitize_rules.is_unsafe_comment((node as html_comment).data);
+        }
+        return false;
+    }
+
+    /** the namespace rules: false when a spec-conformant parser could not have produced `e` where it stands */
+    private static def has_valid_namespace(rules: policy, e: html_element, root: html_node) : bool {
+        tag : string = io_strings.to_lower(e.tag_name);
+        parent_ns : _int64 = html_namespace.html;
+        parent_tag : string = "template";
+        p := e.parent_node;
+        if(p != null && p!! is html_element) {
+            pe := p!! as html_element;
+            parent_ns = pe.namespace;
+            parent_tag = io_strings.to_lower(pe.tag_name);
+        }
+        if(e.namespace == html_namespace.svg) {
+            if(parent_ns == html_namespace.html) {
+                return tag == "svg";
+            }
+            if(parent_ns == html_namespace.mathml) {
+                return tag == "svg" && (parent_tag == "annotation-xml" || is_mathml_text_integration_point(parent_tag));
+            }
+            return sanitize_tables.is_svg_tag(tag);
+        }
+        if(e.namespace == html_namespace.mathml) {
+            if(parent_ns == html_namespace.html) {
+                return tag == "math";
+            }
+            if(parent_ns == html_namespace.svg) {
+                return tag == "math" && parent_tag == "annotation-xml";
+            }
+            return sanitize_tables.is_mathml_tag(tag);
+        }
+        if(e.namespace == html_namespace.html) {
+            if(parent_ns == html_namespace.svg && parent_tag != "annotation-xml") {
+                return false;
+            }
+            if(parent_ns == html_namespace.mathml && !is_mathml_text_integration_point(parent_tag)) {
+                return false;
+            }
+            if(sanitize_tables.is_mathml_tag(tag)) {
+                return false;
+            }
+            return sanitize_tables.is_common_tag(tag) || !sanitize_tables.is_svg_tag(tag);
+        }
+        return false;
+    }
+
+    private static def is_mathml_text_integration_point(tag: string) : bool {
+        return tag == "mi" || tag == "mo" || tag == "mn" || tag == "ms" || tag == "mtext";
+    }
+
+    /** takes `node` out of its parent; its children move up in its place when the policy keeps content */
+    private static def remove_node(rules: policy, node: html_node, tag: string, hoist: bool) {
+        parent := node.parent_node;
+        if(hoist && rules.keep_content && !rules.forbidden_contents.contains_key(tag) && parent != null) {
+            kids := new list<html_node>();
+            foreach(child in node.child_nodes) {
+                kids.add(child);
+            }
+            foreach(child in kids) {
+                parent!!.insert_before(child, node);
+            }
+        }
+        node.detach();
+    }
+
+    /**
+     * Judges one node: DOMPurify's _sanitizeElements and _sanitizeAttributes in order. Returns true when the
+     * node was removed.
+     */
+    private static def sanitize_node(rules: policy, node: html_node, root: html_node) : bool {
+        tag : string = name_of(node);
+        if(is_unsafe(node, tag)) {
+            remove_node(rules, node, tag, false);
+            return true;
+        }
+        allowed : bool = rules.allowed_tags.contains_key(tag);
+        if(!allowed && tag == "tbody" && rules.allowed_tags.contains_key("table")) {
+            allowed = true;
+        }
+        if(rules.forbidden_tags.contains_key(tag) || !allowed) {
+            remove_node(rules, node, tag, true);
+            return true;
+        }
+        if(!(node is html_element)) {
+            return false;
+        }
+        e := node as html_element;
+        if(!has_valid_namespace(rules, e, root)) {
+            remove_node(rules, node, tag, false);
+            return true;
+        }
+        if((tag == "noscript" || tag == "noembed" || tag == "noframes") && sanitize_rules.closes_fallback_tag(e.inner_html())) {
+            remove_node(rules, node, tag, false);
+            return true;
+        }
+        sanitize_attributes(rules, e, tag);
+        hook := rules.element_hook;
+        if(hook != null) {
+            hook!!(e);
+            if(e.parent_node == null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** the full name of an attribute as DOMPurify sees it: xlink:href, xml:lang, xmlns:xlink, or the plain name */
+    private static def full_name(a: html_attribute) : string {
+        if(a.namespace == html_namespace.xml) {
+            return "xml:" + a.name;
+        }
+        if(a.namespace == html_namespace.xmlns) {
+            if(a.name == "xmlns") {
+                return "xmlns";
+            }
+            return "xmlns:" + a.name;
+        }
+        if(a.namespace == html_namespace.xlink) {
+            return "xlink:" + a.name;
+        }
+        if(a.prefix != "") {
+            return a.prefix + ":" + a.name;
+        }
+        return a.name;
+    }
+
+    /** every attribute of `e`, from the last to the first */
+    private static def sanitize_attributes(rules: policy, e: html_element, tag: string) {
+        k : _int64 = e.attributes.size() - 1;
+        while(k >= 0) {
+            if(k >= e.attributes.size()) {
+                k = e.attributes.size() - 1;
+                continue;
+            }
+            a := e.attributes.at(k);
+            name : string = full_name(a);
+            lower_name : string = io_strings.to_lower(name);
+            raw : string = a.value;
+            value : string = raw;
+            if(name != "value") {
+                value = sanitize_rules.trim(raw);
+            }
+            keep : bool = true;
+            if(sanitize_rules.is_breakout_value(value) || (lower_name == "attributename" && io_strings.contains(value, "href"))
+                    || rules.forbidden_attributes.contains_key(lower_name)) {
+                keep = false;
+            } else {
+                hook := rules.attribute_hook;
+                if(hook != null) {
+                    keep = hook!!(e, lower_name, value);
+                } else {
+                    keep = is_valid_attribute(rules, tag, lower_name, value);
+                }
+            }
+            if(!keep) {
+                if(lower_name == "is") {
+                    // a browser cannot take `is` off an element once it is there, so DOMPurify empties it; the same here, for the same output
+                    a.value = "";
+                } else {
+                    e.attributes.remove_at(k);
+                }
+                k--;
+                continue;
+            }
+            if(value != raw) {
+                a.value = value;
+            }
+            k--;
+        }
+    }
+
+    /** DOMPurify's _isValidAttribute: is the attribute `lower_name` with `value` kept on the element `tag`? */
+    static def is_valid_attribute(rules: policy, tag: string, lower_name: string, value: string) : bool {
+        if(rules.forbidden_attributes.contains_key(lower_name)) {
+            return false;
+        }
+        // the patch directives of declarative partial updates: `patchsrc` always, `for` outside label and output
+        if(lower_name == "patchsrc") {
+            return false;
+        }
+        if(lower_name == "for" && tag != "label" && tag != "output") {
+            return false;
+        }
+        // an id or a name that would shadow a property of document or of a form
+        if((lower_name == "id" || lower_name == "name") && rules.clobbering.contains_key(value)) {
+            return false;
+        }
+        permitted : bool = rules.allowed_attributes.contains_key(lower_name);
+        if(!permitted) {
+            on_tag := rules.allowed_on.at(tag);
+            if(on_tag != null && on_tag!!.contains_key(lower_name)) {
+                permitted = true;
+            }
+        }
+        if(rules.data_attributes && sanitize_rules.is_data_attribute(lower_name)) {
+            return true;
+        }
+        if(rules.aria_attributes && sanitize_rules.is_aria_attribute(lower_name)) {
+            return true;
+        }
+        if(!permitted) {
+            return false;
+        }
+        if(rules.uri_safe_attributes.contains_key(lower_name)) {
+            return true;
+        }
+        compact : string = sanitize_rules.compact(value);
+        if(sanitize_rules.is_allowed_uri(compact, rules.allowed_schemes)) {
+            return true;
+        }
+        if((lower_name == "src" || lower_name == "xlink:href" || lower_name == "href") && tag != "script"
+                && sanitize_rules.starts_with_data(value) && rules.data_uri_tags.contains_key(tag)) {
+            return true;
+        }
+        if(rules.unknown_schemes_allowed && !sanitize_rules.is_script_or_data(compact)) {
+            return true;
+        }
+        return value == "";
+    }
+}
+
+/**
+ * The name tables the namespace rules ask: every SVG element the standard knows (kept or not), every MathML
+ * element, and the elements that exist in both HTML and SVG. Built once. Everything is static.
+ */
+class sanitize_tables {
+    private static svg_tags : hash_map<string, bool>? = null;
+    private static mathml_tags : hash_map<string, bool>? = null;
+    private static common_tags : hash_map<string, bool>? = null;
+
+    private static def make() {
+        if(svg_tags != null) {
+            return;
+        }
+        s := sanitize_lists.set_of(sanitize_lists.svg_tags());
+        foreach(t in sanitize_lists.svg_filter_tags()) { s.put(t, true); }
+        foreach(t in sanitize_lists.svg_disallowed_tags()) { s.put(t, true); }
+        svg_tags = s;
+        m := sanitize_lists.set_of(sanitize_lists.mathml_tags());
+        foreach(t in sanitize_lists.mathml_disallowed_tags()) { m.put(t, true); }
+        mathml_tags = m;
+        common_tags = sanitize_lists.set_of(sanitize_lists.common_svg_and_html_tags());
+    }
+
+    /** true for a name SVG defines (lower case) */
+    static def is_svg_tag(tag: string) : bool {
+        make();
+        return svg_tags!!.contains_key(tag);
+    }
+
+    /** true for a name MathML defines */
+    static def is_mathml_tag(tag: string) : bool {
+        make();
+        return mathml_tags!!.contains_key(tag);
+    }
+
+    /** true for title, style, font, a, script: HTML and SVG both have them */
+    static def is_common_tag(tag: string) : bool {
+        make();
+        return common_tags!!.contains_key(tag);
+    }
+}

@@ -1,0 +1,62 @@
+mod sanitize_tests_api;
+
+import ( std.testing, std.io, html5, sanitize )
+
+/**
+ * The API as the README shows it: the three-line front door, a policy block, a policy kept and used again, the
+ * tree, the hooks, escaped text. These are the examples of the README, run.
+ */
+
+tests "sanitize.api" {
+    test "the front door: sanitize.html with the defaults" {
+        expect(sanitize.html("<p>Hello <b onclick=\"steal()\">world</b><script>alert(1)</script></p>")).should_be("<p>Hello <b>world</b></p>");
+        expect(sanitize.html("<a href=\"javascript:alert(1)\">x</a>")).should_be("<a>x</a>");
+        expect(sanitize.html("<a href=\"https://example.com\" target=\"_blank\">x</a>")).should_be("<a href=\"https://example.com\">x</a>");
+        expect(sanitize.html("<img src=\"x\" onerror=\"alert(1)\">")).should_be("<img src=\"x\">");
+        expect(sanitize.html("plain text & no tags")).should_be("plain text & no tags");
+        expect(sanitize.html("<svg><circle r=\"1\"/></svg>")).should_be("");
+        expect(sanitize.html("<!-- note --><p>x</p>")).should_be("<p>x</p>");
+    }
+    test "a block changes the defaults" {
+        clean := sanitize.html("<iframe src=\"https://e.com\"></iframe><a target=\"_blank\" href=\"/x\">y</a><style>b{}</style>") {
+            allow("iframe");
+            allow_attribute("a", "target");
+            forbid("style");
+        };
+        expect(clean).should_be("<iframe src=\"https://e.com\"></iframe><a target=\"_blank\" href=\"/x\">y</a>");
+        expect(sanitize.html("<svg><circle r=\"1\"></circle></svg>") { svg(); }).should_be("<svg><circle r=\"1\"></circle></svg>");
+    }
+    test "a policy kept and used again" {
+        p := sanitize.policy { only("p", "a", "em", "strong", "code", "pre"); only_attributes("href"); };
+        expect(p.apply("<div><p>one <em>two</em> <a href=\"/x\" title=\"t\">three</a></p></div>")).should_be("<p>one <em>two</em> <a href=\"/x\">three</a></p>");
+        expect(p.apply("<h1>title</h1>")).should_be("title");
+        frag := p.tree("<p>a</p><p>b</p><script>x</script>");
+        expect(frag.children().size()).should_be(2);
+        expect(frag.to_html()).should_be("<p>a</p><p>b</p>");
+        expect(p.allows("p"), "p is allowed");
+        expect(!p.allows("div"), "div is not");
+        expect(p.allows_attribute("a", "href", "https://x"), "a safe link");
+        expect(!p.allows_attribute("a", "href", "javascript:x"), "a script link");
+    }
+    test "hooks: on_element and on_attribute" {
+        p := sanitize.policy {
+            on_element { e -> if(e.name() == "a") { e.set_attribute("rel", "noopener"); } };
+        };
+        expect(p.apply("<a href=\"https://x\">y</a>")).should_be("<a href=\"https://x\" rel=\"noopener\">y</a>");
+        q := sanitize.policy {
+            on_attribute { e, name, value -> name == "href" || name == "class" };
+        };
+        expect(q.apply("<a href=\"javascript:alert(1)\" class=\"c\" title=\"t\">y</a>")).should_be("<a href=\"javascript:alert(1)\" class=\"c\">y</a>");
+        r := sanitize.policy { on_element { e -> if(e.name() == "b") { e.detach(); } }; };
+        expect(r.apply("<p>x<b>y</b>z</p>")).should_be("<p>xz</p>");
+    }
+    test "escaped text" {
+        expect(sanitize.text("<b>x</b> & \"y\" 'z'")).should_be("&lt;b&gt;x&lt;/b&gt; &amp; &quot;y&quot; &#39;z&#39;");
+    }
+    test "the lower layer: an html5 tree cleaned in place" {
+        doc := html5.parse("<p onclick=\"x\">a<script>b</script></p>");
+        body := doc.body()!!;
+        sanitize.policy().clean(body);
+        expect(body.inner_html()).should_be("<p>a</p>");
+    }
+}
