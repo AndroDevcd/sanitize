@@ -8,6 +8,6 @@
   "tags": ["html", "sanitizer", "xss", "security", "allowlist", "web", "text"],
   "license": "Apache-2.0",
   "packages": {
-    "github.com/androdevcd/html5": "0.1.0"
+    "github.com/androdevcd/html5": "0.2.0"
   }
 }
