@@ -17,7 +17,7 @@ hone install github.com/androdevcd/sanitize
 import ( sanitize )
 ```
 
-Needs Sharp 0.7.6 or newer. It brings `github.com/androdevcd/html5` with it.
+Needs Sharp 0.8.0 or newer. It brings `github.com/androdevcd/html5` with it.
 
 ## Use
 

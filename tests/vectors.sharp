@@ -16,7 +16,7 @@ class vector_file { }
 
 /** one vector */
 class vector {
-    index : _int64 = 0;
+    index : long = 0;
     title : string = "";
     payload : string = "";
     expected : list<string> = new list<string>();
@@ -26,14 +26,14 @@ class vector {
 def read_vectors() : list<vector> {
     result := new list<vector>();
     root := json.parse(vector_file.text());
-    for(k : _int64 = 0; k < root.size(); k++) {
+    for(k : long = 0; k < root.size(); k++) {
         item := root.at(k);
         v := new vector();
         v.index = item.member("index").as_int();
         v.title = item.string_or("title", "");
         v.payload = item.member("payload").as_string();
         expected := item.member("expected");
-        for(j : _int64 = 0; j < expected.size(); j++) {
+        for(j : long = 0; j < expected.size(); j++) {
             v.expected.add(expected.at(j).as_string());
         }
         result.add(v);
@@ -42,9 +42,9 @@ def read_vectors() : list<vector> {
 }
 
 /** a canonical dump of a tree: names, namespaces, sorted attributes, text and comments, one node per line */
-def dump(node: html_node, depth: _int64, out: string_builder) {
+def dump(node: html_node, depth: long, out: string_builder) {
     foreach(child in node.child_nodes) {
-        for(k : _int64 = 0; k < depth; k++) {
+        for(k : long = 0; k < depth; k++) {
             out.append("  ");
         }
         if(child is html_element) {
@@ -113,8 +113,8 @@ class default_names {
  *   222:    `<selectedcontent>` - the vector expects it kept, but DOMPurify's own default list (src/tags.js) does not
  *           hold it since 3.4.5 and its FORBID_CONTENTS does; the port follows the list, so the element goes.
  */
-def known_failures() : hash_map<_int64, string> {
-    result := new hash_map<_int64, string>();
+def known_failures() : hash_map<long, string> {
+    result := new hash_map<long, string>();
     result.put(54, "isindex: dropped from the HTML standard in 2016, an unknown element here");
     result.put(57, "isindex: dropped from the HTML standard in 2016, an unknown element here");
     result.put(222, "selectedcontent: not on DOMPurify's own default list since 3.4.5");

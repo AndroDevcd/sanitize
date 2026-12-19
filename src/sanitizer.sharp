@@ -76,10 +76,10 @@ class sanitizer {
 
     /** every child node of `parent`, in order; a removed node's hoisted children are visited in its place */
     private static def walk_children(rules: policy, parent: html_node, root: html_node) {
-        k : _int64 = 0;
+        k : long = 0;
         while(k < parent.child_nodes.size()) {
             node := parent.child_nodes.at(k);
-            before : _int64 = parent.child_nodes.size();
+            before : long = parent.child_nodes.size();
             removed : bool = sanitize_node(rules, node, root);
             if(removed) {
                 // the node is gone; what took its place (hoisted children, or the next sibling) is at k now
@@ -176,7 +176,7 @@ class sanitizer {
     /** the namespace rules: false when a spec-conformant parser could not have produced `e` where it stands */
     private static def has_valid_namespace(rules: policy, e: html_element, root: html_node) : bool {
         tag : string = io_strings.to_lower(e.tag_name);
-        parent_ns : _int64 = html_namespace.html;
+        parent_ns : long = html_namespace.html;
         parent_tag : string = "template";
         p := e.parent_node;
         if(p != null && p!! is html_element) {
@@ -299,7 +299,7 @@ class sanitizer {
 
     /** every attribute of `e`, from the last to the first */
     private static def sanitize_attributes(rules: policy, e: html_element, tag: string) {
-        k : _int64 = e.attributes.size() - 1;
+        k : long = e.attributes.size() - 1;
         while(k >= 0) {
             if(k >= e.attributes.size()) {
                 k = e.attributes.size() - 1;

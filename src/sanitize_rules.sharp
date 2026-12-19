@@ -15,32 +15,32 @@ import ( std.io )
  * Everything is static; a program uses them only when it writes its own checks.
  */
 class sanitize_rules {
-    private static def is_letter(c: _int64) : bool {
+    private static def is_letter(c: long) : bool {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
     }
 
-    private static def is_digit(c: _int64) : bool {
+    private static def is_digit(c: long) : bool {
         return c >= '0' && c <= '9';
     }
 
     /** a word character of a regular expression: a letter, a digit or `_` */
-    static def is_word(c: _int64) : bool {
+    static def is_word(c: long) : bool {
         return is_letter(c) || is_digit(c) || c == '_';
     }
 
     /** the byte at `at`, as 0..255 */
-    private static def byte_at(d: _int8[], at: _int64) : _int64 {
+    private static def byte_at(d: char[], at: long) : long {
         return d[at] & 255;
     }
 
     /** `text` without the characters a browser skips inside a link: U+0000-U+0020, U+00A0, U+1680, U+180E, U+2000-U+2029, U+205F, U+3000 */
     static def compact(text: string) : string {
-        d : _int8[] = text.data!!;
-        n : _int64 = sizeof(d);
+        d : char[] = text.data!!;
+        n : long = sizeof(d);
         out := new char_buffer(n + 1);
-        k : _int64 = 0;
+        k : long = 0;
         while(k < n) {
-            b : _int64 = byte_at(d, k);
+            b : long = byte_at(d, k);
             if(b <= 32) {
                 k++;
                 continue;
@@ -50,16 +50,16 @@ class sanitize_rules {
                 continue;
             }
             if(b == 0xE1 && k + 2 < n) {
-                b1 : _int64 = byte_at(d, k + 1);
-                b2 : _int64 = byte_at(d, k + 2);
+                b1 : long = byte_at(d, k + 1);
+                b2 : long = byte_at(d, k + 2);
                 if((b1 == 0x9A && b2 == 0x80) || (b1 == 0xA0 && b2 == 0x8E)) {
                     k += 3;
                     continue;
                 }
             }
             if(b == 0xE2 && k + 2 < n) {
-                b1 : _int64 = byte_at(d, k + 1);
-                b2 : _int64 = byte_at(d, k + 2);
+                b1 : long = byte_at(d, k + 1);
+                b2 : long = byte_at(d, k + 2);
                 if((b1 == 0x80 && b2 >= 0x80 && b2 <= 0xA9) || (b1 == 0x81 && b2 == 0x9F)) {
                     k += 3;
                     continue;
@@ -77,12 +77,12 @@ class sanitize_rules {
 
     /** `text` without blanks, tabs, line ends and form feeds at either end, and without a no-break space there (what a browser's trim does) */
     static def trim(text: string) : string {
-        d : _int8[] = text.data!!;
-        n : _int64 = sizeof(d);
-        start : _int64 = 0;
-        end : _int64 = n;
+        d : char[] = text.data!!;
+        n : long = sizeof(d);
+        start : long = 0;
+        end : long = n;
         while(start < end) {
-            b : _int64 = byte_at(d, start);
+            b : long = byte_at(d, start);
             if(b == 32 || b == 9 || b == 10 || b == 13 || b == 12 || b == 11) {
                 start++;
             } else if(b == 0xC2 && start + 1 < end && byte_at(d, start + 1) == 0xA0) {
@@ -94,7 +94,7 @@ class sanitize_rules {
             }
         }
         while(end > start) {
-            b : _int64 = byte_at(d, end - 1);
+            b : long = byte_at(d, end - 1);
             if(b == 32 || b == 9 || b == 10 || b == 13 || b == 12 || b == 11) {
                 end--;
             } else if(b == 0xA0 && end - 2 >= start && byte_at(d, end - 2) == 0xC2) {
@@ -113,11 +113,11 @@ class sanitize_rules {
 
     /** the blanks, tabs and line ends `text` starts with (the parser drops them in front of the first element) */
     static def leading_whitespace(text: string) : string {
-        d : _int8[] = text.data!!;
-        n : _int64 = sizeof(d);
-        k : _int64 = 0;
+        d : char[] = text.data!!;
+        n : long = sizeof(d);
+        k : long = 0;
         while(k < n) {
-            b : _int64 = byte_at(d, k);
+            b : long = byte_at(d, k);
             if(b == 32 || b == 9 || b == 10 || b == 13) {
                 k++;
             } else {
@@ -133,18 +133,18 @@ class sanitize_rules {
      * followed by a colon (a plain word, a relative path). An empty text is not a link at all: false.
      */
     static def is_allowed_uri(compact_value: string, schemes: hash_map<string, bool>) : bool {
-        d : _int8[] = compact_value.data!!;
-        n : _int64 = sizeof(d);
+        d : char[] = compact_value.data!!;
+        n : long = sizeof(d);
         if(n == 0) {
             return false;
         }
-        first : _int64 = byte_at(d, 0);
+        first : long = byte_at(d, 0);
         if(!is_letter(first)) {
             return true;
         }
-        k : _int64 = 0;
+        k : long = 0;
         while(k < n) {
-            c : _int64 = byte_at(d, k);
+            c : long = byte_at(d, k);
             if(is_letter(c) || c == '+' || c == '.' || c == '-') {
                 k++;
             } else {
@@ -167,7 +167,7 @@ class sanitize_rules {
         if(lower.starts_with("data:")) {
             return true;
         }
-        colon : _int64 = io_strings.index_of(lower, ':');
+        colon : long = io_strings.index_of(lower, ':');
         if(colon < 6) {
             return false;
         }
@@ -175,8 +175,8 @@ class sanitize_rules {
         if(!scheme.ends_with("script")) {
             return false;
         }
-        for(k : _int64 = 0; k < colon - 6; k++) {
-            if(!is_word(scheme.at(k).value)) {
+        for(k : long = 0; k < colon - 6; k++) {
+            if(!is_word(scheme.at(k))) {
                 return false;
             }
         }
@@ -196,14 +196,14 @@ class sanitize_rules {
         if(!name.starts_with("data-")) {
             return false;
         }
-        d : _int8[] = name.data!!;
-        n : _int64 = sizeof(d);
+        d : char[] = name.data!!;
+        n : long = sizeof(d);
         if(n == 5) {
             return false;
         }
-        k : _int64 = 5;
+        k : long = 5;
         while(k < n) {
-            b : _int64 = byte_at(d, k);
+            b : long = byte_at(d, k);
             if(b < 0x80) {
                 if(!(is_word(b) || b == '-' || b == '.')) {
                     return false;
@@ -238,12 +238,12 @@ class sanitize_rules {
         if(!name.starts_with("aria-")) {
             return false;
         }
-        n : _int64 = name.size();
+        n : long = name.size();
         if(n == 5) {
             return false;
         }
-        for(k : _int64 = 5; k < n; k++) {
-            c : _int64 = name.at(k).value;
+        for(k : long = 5; k < n; k++) {
+            c : long = name.at(k);
             if(!(is_word(c) || c == '-')) {
                 return false;
             }
@@ -253,11 +253,11 @@ class sanitize_rules {
 
     /** true when `text` holds `<` followed by `/`, `!` or a word character: something a parser would read as a tag or a comment */
     static def looks_like_markup(text: string) : bool {
-        d : _int8[] = text.data!!;
-        n : _int64 = sizeof(d);
-        for(k : _int64 = 0; k + 1 < n; k++) {
+        d : char[] = text.data!!;
+        n : long = sizeof(d);
+        for(k : long = 0; k + 1 < n; k++) {
             if(d[k] == '<') {
-                c : _int64 = byte_at(d, k + 1);
+                c : long = byte_at(d, k + 1);
                 if(c == '/' || c == '!' || is_word(c)) {
                     return true;
                 }
@@ -268,11 +268,11 @@ class sanitize_rules {
 
     /** true when `text` holds `<` followed by `/` or a word character (a tag) */
     static def looks_like_tag(text: string) : bool {
-        d : _int8[] = text.data!!;
-        n : _int64 = sizeof(d);
-        for(k : _int64 = 0; k + 1 < n; k++) {
+        d : char[] = text.data!!;
+        n : long = sizeof(d);
+        for(k : long = 0; k + 1 < n; k++) {
             if(d[k] == '<') {
-                c : _int64 = byte_at(d, k + 1);
+                c : long = byte_at(d, k + 1);
                 if(c == '/' || is_word(c)) {
                     return true;
                 }
@@ -315,9 +315,9 @@ class sanitize_rules {
             return true;
         }
         lower : string = io_strings.to_lower(value);
-        at : _int64 = 0;
+        at : long = 0;
         while(true) {
-            found : _int64 = index_of_text(lower, "</", at);
+            found : long = index_of_text(lower, "</", at);
             if(found < 0) {
                 return false;
             }
@@ -333,13 +333,13 @@ class sanitize_rules {
     }
 
     /** the position of `needle` in `text` at or after `from`, or -1 */
-    static def index_of_text(text: string, needle: string, from: _int64) : _int64 {
-        n : _int64 = text.size();
-        m : _int64 = needle.size();
-        for(k : _int64 = from; k + m <= n; k++) {
+    static def index_of_text(text: string, needle: string, from: long) : long {
+        n : long = text.size();
+        m : long = needle.size();
+        for(k : long = from; k + m <= n; k++) {
             hit : bool = true;
-            for(j : _int64 = 0; j < m; j++) {
-                if(text.at(k + j).value != needle.at(j).value) {
+            for(j : long = 0; j < m; j++) {
+                if(text.at(k + j) != needle.at(j)) {
                     hit = false;
                     break;
                 }
@@ -353,12 +353,12 @@ class sanitize_rules {
 
     /** `text` with `&`, `<`, `>`, `"` and `'` written as character references: safe between tags and inside a quoted attribute */
     static def escape(text: string) : string {
-        d : _int8[] = text.data!!;
-        n : _int64 = sizeof(d);
+        d : char[] = text.data!!;
+        n : long = sizeof(d);
         out := new char_buffer(n + 16);
-        start : _int64 = 0;
-        for(k : _int64 = 0; k < n; k++) {
-            c : _int64 = d[k];
+        start : long = 0;
+        for(k : long = 0; k < n; k++) {
+            c : long = d[k];
             replacement : string = "";
             if(c == '&') {
                 replacement = "&amp;";

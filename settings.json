@@ -1,8 +1,8 @@
 {
   "kind": "package",
   "package": "github.com/androdevcd/sanitize",
-  "version": "0.1.0",
-  "sharp": "0.7.6",
+  "version": "0.2.0",
+  "sharp": "0.8.0",
   "name": "sanitize",
   "description": "An HTML sanitizer: an allowlist of elements, attributes and URL schemes over the html5 tree, so user text can be shown safely",
   "tags": ["html", "sanitizer", "xss", "security", "allowlist", "web", "text"],
